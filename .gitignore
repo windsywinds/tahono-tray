@@ -1,0 +1,8 @@
+/dist/
+/target/
+/Cargo.lock
+/node_modules/
+/src/output.css
+
+*.txt
+*.bak
