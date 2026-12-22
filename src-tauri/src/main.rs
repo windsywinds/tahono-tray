@@ -25,6 +25,10 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
     REG_VALUE_TYPE,
 };
+use std::ffi::OsString;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
 
 const GITHUB_RELEASES_API_URL: &str =
     "https://api.github.com/repos/windsywinds/tahono-tray/releases/latest";
@@ -85,6 +89,55 @@ struct ActiveDeviceState(Mutex<String>);
 
 struct ValidDevicesState {
     devices: Mutex<Vec<String>>,
+    config_path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DeviceType {
+    Headphones,
+    #[default]
+    Speakers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AppTheme {
+    Dark,
+    Light,
+}
+
+impl AppTheme {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    fn as_tauri_theme(self) -> tauri::Theme {
+        match self {
+            Self::Dark => tauri::Theme::Dark,
+            Self::Light => tauri::Theme::Light,
+        }
+    }
+}
+
+struct AppThemePreference {
+    theme: Mutex<Option<AppTheme>>,
+    config_path: PathBuf,
+}
+
+struct DeviceTypesState {
+    device_types: Mutex<HashMap<String, DeviceType>>,
     config_path: PathBuf,
 }
 
@@ -322,6 +375,75 @@ fn set_valid_devices(
     Ok(selected_devices)
 }
 
+#[tauri::command]
+fn get_device_types(
+    app_handle: tauri::AppHandle,
+) -> Result<HashMap<String, DeviceType>, String> {
+    let state = app_handle
+        .try_state::<DeviceTypesState>()
+        .ok_or_else(|| "Device type state is unavailable.".to_string())?;
+    state
+        .device_types
+        .lock()
+        .map(|device_types| device_types.clone())
+        .map_err(|_| "Could not access device types.".to_string())
+}
+
+#[tauri::command]
+fn set_device_type(
+    app_handle: tauri::AppHandle,
+    device_name: String,
+    device_type: DeviceType,
+) -> Result<String, String> {
+    if !get_audio_devices()?.contains(&device_name) {
+        return Err("The selected audio device is no longer available.".to_string());
+    }
+
+    let state = app_handle
+        .try_state::<DeviceTypesState>()
+        .ok_or_else(|| "Device type state is unavailable.".to_string())?;
+    let mut device_types = state
+        .device_types
+        .lock()
+        .map_err(|_| "Could not update device types.".to_string())?;
+    let mut updated_device_types = device_types.clone();
+    updated_device_types.insert(device_name.clone(), device_type);
+    let config = serde_json::to_vec(&updated_device_types)
+        .map_err(|error| format!("Could not serialize device types: {error}"))?;
+    fs::write(&state.config_path, config)
+        .map_err(|error| format!("Could not save device types: {error}"))?;
+    *device_types = updated_device_types;
+    drop(device_types);
+
+    let active_device = app_handle
+        .try_state::<ActiveDeviceState>()
+        .ok_or_else(|| "Active device state is unavailable.".to_string())?;
+    let active_device = active_device
+        .0
+        .lock()
+        .map_err(|_| "Could not read the active audio device.".to_string())?
+        .clone();
+    if active_device == device_name {
+        if let (Some(tray), Some(icons)) = (
+            app_handle.tray_by_id("main_tray"),
+            app_handle.try_state::<AppIcons>(),
+        ) {
+            update_tray_icon_by_name(
+                &tray,
+                &device_name,
+                &icons,
+                configured_tray_icon_color(&app_handle),
+            )?;
+        }
+    }
+
+    Ok(match device_type {
+        DeviceType::Headphones => "headphones",
+        DeviceType::Speakers => "speakers",
+    }
+    .to_string())
+}
+
 fn system_uses_light_theme() -> Result<bool, String> {
     let key_name: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
         .encode_utf16()
@@ -409,12 +531,23 @@ fn update_tray_icon_by_name(
     color: TrayIconColor,
 ) -> Result<(), String> {
     let color = resolve_tray_icon_color(color);
-    let icon = if device_name.contains("PRO X 2 LIGHTSPEED") {
+    let device_types = tray
+        .app_handle()
+        .try_state::<DeviceTypesState>()
+        .ok_or_else(|| "Device type state is unavailable.".to_string())?;
+    let device_type = device_types
+        .device_types
+        .lock()
+        .map_err(|_| "Could not access device types.".to_string())?
+        .get(device_name)
+        .copied()
+        .unwrap_or_default();
+    let icon = if device_type == DeviceType::Headphones {
         Some(match color {
             TrayIconColor::Black => icons.headphones_black.clone(),
             TrayIconColor::White | TrayIconColor::Auto => icons.headphones_white.clone(),
         })
-    } else if device_name.contains("JieLi AC46") {
+    } else if device_type == DeviceType::Speakers {
         Some(match color {
             TrayIconColor::Black => icons.speaker_black.clone(),
             TrayIconColor::White | TrayIconColor::Auto => icons.speaker_white.clone(),
@@ -595,13 +728,34 @@ fn minimize_window(app_handle: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_application_theme(app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
+    let preference = app_handle
+        .try_state::<AppThemePreference>()
+        .ok_or_else(|| "Theme preference is unavailable.".to_string())?;
+    preference
+        .theme
+        .lock()
+        .map(|theme| theme.map(|theme| theme.as_str().to_string()))
+        .map_err(|_| "Could not read the theme preference.".to_string())
+}
+
+#[tauri::command]
 fn set_application_theme(app_handle: tauri::AppHandle, theme: String) -> Result<(), String> {
-    let theme = match theme.as_str() {
-        "dark" => tauri::Theme::Dark,
-        "light" => tauri::Theme::Light,
-        _ => return Err("Unsupported theme selected.".to_string()),
-    };
-    app_handle.set_theme(Some(theme));
+    let theme = AppTheme::parse(&theme).ok_or_else(|| "Unsupported theme selected.".to_string())?;
+    let preference = app_handle
+        .try_state::<AppThemePreference>()
+        .ok_or_else(|| "Theme preference is unavailable.".to_string())?;
+    let mut saved_theme = preference
+        .theme
+        .lock()
+        .map_err(|_| "Could not update the theme preference.".to_string())?;
+    let serialized_theme = serde_json::to_vec(&theme)
+        .map_err(|error| format!("Could not encode the theme preference: {error}"))?;
+    fs::write(&preference.config_path, serialized_theme)
+        .map_err(|error| format!("Could not save the theme preference: {error}"))?;
+    *saved_theme = Some(theme);
+    drop(saved_theme);
+    app_handle.set_theme(Some(theme.as_tauri_theme()));
     Ok(())
 }
 
@@ -694,6 +848,51 @@ fn windows_installer_asset(release: &GitHubRelease) -> Result<&GitHubReleaseAsse
         .ok_or_else(|| "The latest release has no Windows installer asset.".to_string())
 }
 
+fn update_installer_command(
+    installer_path: &Path,
+    install_dir: &Path,
+    log_path: &Path,
+) -> Result<Command, String> {
+    let extension = installer_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .ok_or_else(|| "The downloaded update has no installer file extension.".to_string())?;
+
+    if extension.eq_ignore_ascii_case("msi") {
+        let mut command = Command::new("msiexec.exe");
+        command.arg("/i").arg(installer_path);
+
+        let clean_dir = install_dir.to_string_lossy();
+        let trimmed_dir = clean_dir.trim_end_matches(&['\\', '/'][..]);
+
+        let mut install_dir_raw = OsString::from("INSTALLDIR=\"");
+        install_dir_raw.push(trimmed_dir);
+        install_dir_raw.push("\"");
+        command.raw_arg(install_dir_raw);
+
+        command
+            .arg("ALLUSERS=2")
+            .arg("MSIINSTALLPERUSER=1")
+            .arg("/passive")
+            .arg("/norestart")
+            .arg("/log")
+            .arg(log_path);
+
+        Ok(command)
+    } else if extension.eq_ignore_ascii_case("exe") {
+        Ok(Command::new(installer_path))
+    } else {
+        Err("The downloaded update is not a supported Windows installer.".to_string())
+    }
+}
+
+fn report_update_install_error(app_handle: &tauri::AppHandle, message: String) {
+    log::error!("{message}");
+    if let Err(error) = app_handle.emit("update-install-failed", message) {
+        log::error!("Could not report update installation failure: {error}");
+    }
+}
+
 #[tauri::command]
 async fn check_for_updates(app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
     let release = fetch_latest_github_release().await?;
@@ -706,6 +905,7 @@ async fn check_for_updates(app_handle: tauri::AppHandle) -> Result<Option<String
     Ok(Some(release.tag_name))
 }
 
+// TODO: Implement Tauri updater plugin
 #[tauri::command]
 async fn download_update(app_handle: tauri::AppHandle) -> Result<String, String> {
     let release = fetch_latest_github_release().await?;
@@ -713,6 +913,12 @@ async fn download_update(app_handle: tauri::AppHandle) -> Result<String, String>
     if !release_is_newer(&release.tag_name, &current_version)? {
         return Err("There is no newer version to download.".to_string());
     }
+    let executable_path = std::env::current_exe()
+        .map_err(|error| format!("Could not locate the running application: {error}"))?;
+    let install_dir = executable_path
+        .parent()
+        .ok_or_else(|| "Could not locate the application installation directory.".to_string())?
+        .to_path_buf();
 
     let asset = windows_installer_asset(&release)?;
     if !asset.browser_download_url.starts_with("https://github.com/") {
@@ -747,8 +953,51 @@ async fn download_update(app_handle: tauri::AppHandle) -> Result<String, String>
     fs::write(&update_path, bytes)
         .map_err(|error| format!("Could not save the downloaded update: {error}"))?;
 
-    // TODO: Downloaded update and handle install.
-    log::info!("Downloaded update {} to {}", release.tag_name, update_path.display());
+    let install_log_path = update_dir.join("install.log");
+    let mut installer = update_installer_command(&update_path, &install_dir, &install_log_path)?;
+    let mut child = installer
+        .spawn()
+        .map_err(|error| format!("Could not launch the update installer: {error}"))?;
+    log::info!(
+        "Launched update installer for {} from {}",
+        release.tag_name,
+        update_path.display()
+    );
+
+    let app_handle_for_monitor = app_handle.clone();
+    std::thread::spawn(move || {
+        let status = match child.wait() {
+            Ok(status) => status,
+            Err(error) => {
+                report_update_install_error(
+                    &app_handle_for_monitor,
+                    format!("Could not wait for the update installer: {error}"),
+                );
+                return;
+            }
+        };
+        if !status.success() && status.code() != Some(3010) {
+            report_update_install_error(
+                &app_handle_for_monitor,
+                format!(
+                    "The update installer failed with exit code {:?}. See {}.",
+                    status.code(),
+                    install_log_path.display()
+                ),
+            );
+            return;
+        }
+
+        if let Err(error) = std::process::Command::new(&executable_path).spawn() {
+            report_update_install_error(
+                &app_handle_for_monitor,
+                format!("The update installed, but the app could not be restarted: {error}"),
+            );
+            return;
+        }
+        app_handle_for_monitor.exit(0);
+    });
+
     Ok(update_path.to_string_lossy().into_owned())
 }
 
@@ -787,8 +1036,11 @@ fn main() {
         switch_to_device,
         get_valid_devices,
         set_valid_devices,
+        get_device_types,
+        set_device_type,
         get_run_on_startup,
         set_run_on_startup,
+        get_application_theme,
         sync_window_to_tray, // Registered tracking link
         hide_window,
         minimize_window,
@@ -807,7 +1059,6 @@ fn main() {
     ])
     .setup(move |app| {
       let app_log_state = app_log_state.clone();
-      app.handle().set_theme(Some(tauri::Theme::Dark));
       let available_devices = get_audio_devices()
           .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
       let config_dir = app.path().app_config_dir()?;
@@ -824,8 +1075,30 @@ fn main() {
       }
       app.manage(app_log_state);
       let config_path = config_dir.join("valid-devices.json");
+      let device_types_config_path = config_dir.join("device-types.json");
+      let theme_config_path = config_dir.join("theme.json");
       let hotkeys_config_path = config_dir.join("hotkeys.json");
       let tray_icon_color_path = config_dir.join("tray-icon-color.json");
+      let saved_theme = match fs::read(&theme_config_path) {
+          Ok(config) => match serde_json::from_slice::<AppTheme>(&config) {
+              Ok(theme) => Some(theme),
+              Err(error) => {
+                  log::error!("Could not parse saved theme preference: {error}");
+                  None
+              }
+          },
+          Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+          Err(error) => {
+              log::error!("Could not load saved theme preference: {error}");
+              None
+          }
+      };
+      app.manage(AppThemePreference {
+          theme: Mutex::new(saved_theme),
+          config_path: theme_config_path,
+      });
+      app.handle()
+          .set_theme(Some(saved_theme.unwrap_or(AppTheme::Dark).as_tauri_theme()));
       let tray_icon_color = match fs::read_to_string(&tray_icon_color_path) {
           Ok(value) => match serde_json::from_str::<String>(&value) {
               Ok(value) => match TrayIconColor::parse(&value) {
@@ -863,6 +1136,16 @@ fn main() {
       app.manage(ValidDevicesState {
           devices: Mutex::new(selected_devices),
           config_path,
+      });
+      let device_types = if device_types_config_path.exists() {
+          let config = fs::read(&device_types_config_path)?;
+          serde_json::from_slice::<HashMap<String, DeviceType>>(&config)?
+      } else {
+          HashMap::new()
+      };
+      app.manage(DeviceTypesState {
+          device_types: Mutex::new(device_types),
+          config_path: device_types_config_path,
       });
 
       let saved_hotkeys = if hotkeys_config_path.exists() {

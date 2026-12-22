@@ -53,17 +53,6 @@ fn load_saved_theme() -> Result<Option<Theme>, String> {
     }
 }
 
-fn save_theme(theme: Theme) -> Result<(), String> {
-    let window = web_sys::window().ok_or_else(|| "Could not access the app window.".to_string())?;
-    let storage = window
-        .local_storage()
-        .map_err(|_| "Could not access saved theme preferences.".to_string())?
-        .ok_or_else(|| "Theme preference storage is unavailable.".to_string())?;
-    storage
-        .set_item(THEME_STORAGE_KEY, theme.as_str())
-        .map_err(|_| "Theme changed, but could not save the preference.".to_string())
-}
-
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "core"])]
@@ -86,15 +75,19 @@ pub(super) fn report_error(error_message: &UseStateHandle<String>, message: impl
     error_message.set(message);
 }
 
-fn apply_native_theme(theme: Theme, error_message: UseStateHandle<String>) {
+fn save_theme_preference(theme: Theme, error_message: UseStateHandle<String>) {
     let args = serde_wasm_bindgen::to_value(&serde_json::json!({
         "theme": theme.as_str()
     }))
     .unwrap();
-
     spawn_local(async move {
-        if invoke_command("set_application_theme", args).await.is_err() {
-            report_error(&error_message, "Could not update the native app theme.");
+        if let Err(error) = invoke_command("set_application_theme", args).await {
+            report_error(
+                &error_message,
+                error
+                    .as_string()
+                    .unwrap_or_else(|| "Could not save the theme preference.".to_string()),
+            );
         }
     });
 }
@@ -120,19 +113,55 @@ pub fn app() -> Html {
         let theme_loaded = theme_loaded.clone();
         let error_message = error_message.clone();
         use_effect_with((), move |_| {
-            let saved_theme = match load_saved_theme() {
-                Ok(Some(saved_theme)) => {
-                    theme.set(saved_theme);
-                    saved_theme
-                }
-                Ok(None) => Theme::Dark,
-                Err(message) => {
-                    report_error(&error_message, message);
-                    Theme::Dark
-                }
-            };
-            apply_native_theme(saved_theme, error_message.clone());
-            theme_loaded.set(true);
+            let theme = theme.clone();
+            let theme_loaded = theme_loaded.clone();
+            let error_message = error_message.clone();
+            spawn_local(async move {
+                let saved_theme = match invoke_command("get_application_theme", JsValue::NULL).await
+                {
+                    Ok(result) => match serde_wasm_bindgen::from_value::<Option<String>>(result) {
+                        Ok(Some(value)) => match Theme::parse(&value) {
+                            Some(theme) => theme,
+                            None => {
+                                report_error(
+                                    &error_message,
+                                    "The saved theme value is invalid.",
+                                );
+                                Theme::Dark
+                            }
+                        },
+                        Ok(None) => match load_saved_theme() {
+                            Ok(Some(theme)) => {
+                                save_theme_preference(theme, error_message.clone());
+                                theme
+                            }
+                            Ok(None) => Theme::Dark,
+                            Err(message) => {
+                                report_error(&error_message, message);
+                                Theme::Dark
+                            }
+                        },
+                        Err(_) => {
+                            report_error(
+                                &error_message,
+                                "Could not read the saved theme preference.",
+                            );
+                            Theme::Dark
+                        }
+                    },
+                    Err(error) => {
+                        report_error(
+                            &error_message,
+                            error
+                                .as_string()
+                                .unwrap_or_else(|| "Could not load the saved theme.".to_string()),
+                        );
+                        Theme::Dark
+                    }
+                };
+                theme.set(saved_theme);
+                theme_loaded.set(true);
+            });
             || {}
         });
     }
@@ -184,15 +213,30 @@ pub fn app() -> Html {
         let theme = theme.clone();
         let error_message = error_message.clone();
         Callback::from(move |new_theme: Theme| {
-            theme.set(new_theme);
-            match save_theme(new_theme) {
-                Ok(()) => {
-                    logger::Logger::info(format!("Theme changed to {}.", new_theme.as_str()));
-                    error_message.set(String::new());
+            let theme = theme.clone();
+            let error_message = error_message.clone();
+            let args = serde_wasm_bindgen::to_value(&serde_json::json!({
+                "theme": new_theme.as_str()
+            }))
+            .unwrap();
+            spawn_local(async move {
+                match invoke_command("set_application_theme", args).await {
+                    Ok(_) => {
+                        theme.set(new_theme);
+                        error_message.set(String::new());
+                        logger::Logger::info(format!(
+                            "Theme changed to {}.",
+                            new_theme.as_str()
+                        ));
+                    }
+                    Err(error) => report_error(
+                        &error_message,
+                        error.as_string().unwrap_or_else(|| {
+                            "Could not save the theme preference.".to_string()
+                        }),
+                    ),
                 }
-                Err(message) => report_error(&error_message, message),
-            }
-            apply_native_theme(new_theme, error_message.clone());
+            });
         })
     };
 

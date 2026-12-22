@@ -113,6 +113,19 @@ fn tray_icon_color_preference_parses_only_supported_options() {
 }
 
 #[test]
+fn device_types_default_to_speakers_and_support_headphones() {
+    assert_eq!(DeviceType::default(), DeviceType::Speakers);
+    assert_eq!(
+        serde_json::from_str::<DeviceType>("\"headphones\"").unwrap(),
+        DeviceType::Headphones
+    );
+    assert_eq!(
+        serde_json::to_string(&DeviceType::Speakers).unwrap(),
+        "\"speakers\""
+    );
+}
+
+#[test]
 fn app_log_files_retain_only_the_most_recent_1000_lines() {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
