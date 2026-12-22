@@ -88,6 +88,55 @@ struct ValidDevicesState {
     config_path: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DeviceType {
+    Headphones,
+    #[default]
+    Speakers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AppTheme {
+    Dark,
+    Light,
+}
+
+impl AppTheme {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    fn as_tauri_theme(self) -> tauri::Theme {
+        match self {
+            Self::Dark => tauri::Theme::Dark,
+            Self::Light => tauri::Theme::Light,
+        }
+    }
+}
+
+struct AppThemePreference {
+    theme: Mutex<Option<AppTheme>>,
+    config_path: PathBuf,
+}
+
+struct DeviceTypesState {
+    device_types: Mutex<HashMap<String, DeviceType>>,
+    config_path: PathBuf,
+}
+
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct HotkeyConfiguration {
     id: String,
@@ -322,6 +371,75 @@ fn set_valid_devices(
     Ok(selected_devices)
 }
 
+#[tauri::command]
+fn get_device_types(
+    app_handle: tauri::AppHandle,
+) -> Result<HashMap<String, DeviceType>, String> {
+    let state = app_handle
+        .try_state::<DeviceTypesState>()
+        .ok_or_else(|| "Device type state is unavailable.".to_string())?;
+    state
+        .device_types
+        .lock()
+        .map(|device_types| device_types.clone())
+        .map_err(|_| "Could not access device types.".to_string())
+}
+
+#[tauri::command]
+fn set_device_type(
+    app_handle: tauri::AppHandle,
+    device_name: String,
+    device_type: DeviceType,
+) -> Result<String, String> {
+    if !get_audio_devices()?.contains(&device_name) {
+        return Err("The selected audio device is no longer available.".to_string());
+    }
+
+    let state = app_handle
+        .try_state::<DeviceTypesState>()
+        .ok_or_else(|| "Device type state is unavailable.".to_string())?;
+    let mut device_types = state
+        .device_types
+        .lock()
+        .map_err(|_| "Could not update device types.".to_string())?;
+    let mut updated_device_types = device_types.clone();
+    updated_device_types.insert(device_name.clone(), device_type);
+    let config = serde_json::to_vec(&updated_device_types)
+        .map_err(|error| format!("Could not serialize device types: {error}"))?;
+    fs::write(&state.config_path, config)
+        .map_err(|error| format!("Could not save device types: {error}"))?;
+    *device_types = updated_device_types;
+    drop(device_types);
+
+    let active_device = app_handle
+        .try_state::<ActiveDeviceState>()
+        .ok_or_else(|| "Active device state is unavailable.".to_string())?;
+    let active_device = active_device
+        .0
+        .lock()
+        .map_err(|_| "Could not read the active audio device.".to_string())?
+        .clone();
+    if active_device == device_name {
+        if let (Some(tray), Some(icons)) = (
+            app_handle.tray_by_id("main_tray"),
+            app_handle.try_state::<AppIcons>(),
+        ) {
+            update_tray_icon_by_name(
+                &tray,
+                &device_name,
+                &icons,
+                configured_tray_icon_color(&app_handle),
+            )?;
+        }
+    }
+
+    Ok(match device_type {
+        DeviceType::Headphones => "headphones",
+        DeviceType::Speakers => "speakers",
+    }
+    .to_string())
+}
+
 fn system_uses_light_theme() -> Result<bool, String> {
     let key_name: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
         .encode_utf16()
@@ -409,12 +527,23 @@ fn update_tray_icon_by_name(
     color: TrayIconColor,
 ) -> Result<(), String> {
     let color = resolve_tray_icon_color(color);
-    let icon = if device_name.contains("PRO X 2 LIGHTSPEED") {
+    let device_types = tray
+        .app_handle()
+        .try_state::<DeviceTypesState>()
+        .ok_or_else(|| "Device type state is unavailable.".to_string())?;
+    let device_type = device_types
+        .device_types
+        .lock()
+        .map_err(|_| "Could not access device types.".to_string())?
+        .get(device_name)
+        .copied()
+        .unwrap_or_default();
+    let icon = if device_type == DeviceType::Headphones {
         Some(match color {
             TrayIconColor::Black => icons.headphones_black.clone(),
             TrayIconColor::White | TrayIconColor::Auto => icons.headphones_white.clone(),
         })
-    } else if device_name.contains("JieLi AC46") {
+    } else if device_type == DeviceType::Speakers {
         Some(match color {
             TrayIconColor::Black => icons.speaker_black.clone(),
             TrayIconColor::White | TrayIconColor::Auto => icons.speaker_white.clone(),
@@ -595,13 +724,34 @@ fn minimize_window(app_handle: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_application_theme(app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
+    let preference = app_handle
+        .try_state::<AppThemePreference>()
+        .ok_or_else(|| "Theme preference is unavailable.".to_string())?;
+    preference
+        .theme
+        .lock()
+        .map(|theme| theme.map(|theme| theme.as_str().to_string()))
+        .map_err(|_| "Could not read the theme preference.".to_string())
+}
+
+#[tauri::command]
 fn set_application_theme(app_handle: tauri::AppHandle, theme: String) -> Result<(), String> {
-    let theme = match theme.as_str() {
-        "dark" => tauri::Theme::Dark,
-        "light" => tauri::Theme::Light,
-        _ => return Err("Unsupported theme selected.".to_string()),
-    };
-    app_handle.set_theme(Some(theme));
+    let theme = AppTheme::parse(&theme).ok_or_else(|| "Unsupported theme selected.".to_string())?;
+    let preference = app_handle
+        .try_state::<AppThemePreference>()
+        .ok_or_else(|| "Theme preference is unavailable.".to_string())?;
+    let mut saved_theme = preference
+        .theme
+        .lock()
+        .map_err(|_| "Could not update the theme preference.".to_string())?;
+    let serialized_theme = serde_json::to_vec(&theme)
+        .map_err(|error| format!("Could not encode the theme preference: {error}"))?;
+    fs::write(&preference.config_path, serialized_theme)
+        .map_err(|error| format!("Could not save the theme preference: {error}"))?;
+    *saved_theme = Some(theme);
+    drop(saved_theme);
+    app_handle.set_theme(Some(theme.as_tauri_theme()));
     Ok(())
 }
 
@@ -787,8 +937,11 @@ fn main() {
         switch_to_device,
         get_valid_devices,
         set_valid_devices,
+        get_device_types,
+        set_device_type,
         get_run_on_startup,
         set_run_on_startup,
+        get_application_theme,
         sync_window_to_tray, // Registered tracking link
         hide_window,
         minimize_window,
@@ -807,7 +960,6 @@ fn main() {
     ])
     .setup(move |app| {
       let app_log_state = app_log_state.clone();
-      app.handle().set_theme(Some(tauri::Theme::Dark));
       let available_devices = get_audio_devices()
           .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
       let config_dir = app.path().app_config_dir()?;
@@ -824,8 +976,30 @@ fn main() {
       }
       app.manage(app_log_state);
       let config_path = config_dir.join("valid-devices.json");
+      let device_types_config_path = config_dir.join("device-types.json");
+      let theme_config_path = config_dir.join("theme.json");
       let hotkeys_config_path = config_dir.join("hotkeys.json");
       let tray_icon_color_path = config_dir.join("tray-icon-color.json");
+      let saved_theme = match fs::read(&theme_config_path) {
+          Ok(config) => match serde_json::from_slice::<AppTheme>(&config) {
+              Ok(theme) => Some(theme),
+              Err(error) => {
+                  log::error!("Could not parse saved theme preference: {error}");
+                  None
+              }
+          },
+          Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+          Err(error) => {
+              log::error!("Could not load saved theme preference: {error}");
+              None
+          }
+      };
+      app.manage(AppThemePreference {
+          theme: Mutex::new(saved_theme),
+          config_path: theme_config_path,
+      });
+      app.handle()
+          .set_theme(Some(saved_theme.unwrap_or(AppTheme::Dark).as_tauri_theme()));
       let tray_icon_color = match fs::read_to_string(&tray_icon_color_path) {
           Ok(value) => match serde_json::from_str::<String>(&value) {
               Ok(value) => match TrayIconColor::parse(&value) {
@@ -863,6 +1037,16 @@ fn main() {
       app.manage(ValidDevicesState {
           devices: Mutex::new(selected_devices),
           config_path,
+      });
+      let device_types = if device_types_config_path.exists() {
+          let config = fs::read(&device_types_config_path)?;
+          serde_json::from_slice::<HashMap<String, DeviceType>>(&config)?
+      } else {
+          HashMap::new()
+      };
+      app.manage(DeviceTypesState {
+          device_types: Mutex::new(device_types),
+          config_path: device_types_config_path,
       });
 
       let saved_hotkeys = if hotkeys_config_path.exists() {

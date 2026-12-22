@@ -1,20 +1,24 @@
 use super::invoke_command;
+use std::collections::HashMap;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{Event, HtmlInputElement, MouseEvent};
+use web_sys::{Event, HtmlInputElement, HtmlSelectElement, MouseEvent};
 use yew::prelude::*;
 
 #[function_component(Devices)]
 pub fn devices() -> Html {
     let devices = use_state(Vec::<String>::new);
     let valid_devices = use_state(Vec::<String>::new);
+    let device_types = use_state(HashMap::<String, String>::new);
     let current_device = use_state(String::new);
     let error_message = use_state(String::new);
     let saving_selection = use_state(|| false);
+    let saving_device_type = use_state(|| false);
 
     {
         let devices = devices.clone();
         let valid_devices = valid_devices.clone();
+        let device_types = device_types.clone();
         let current_device = current_device.clone();
         let error_message = error_message.clone();
         use_effect_with((), move |_| {
@@ -47,6 +51,19 @@ pub fn devices() -> Html {
                     Err(_) => {
                         super::report_error(&error_message, "Could not load the selected devices.")
                     }
+                }
+
+                match invoke_command("get_device_types", JsValue::NULL).await {
+                    Ok(result) => {
+                        match serde_wasm_bindgen::from_value::<HashMap<String, String>>(result) {
+                            Ok(types) => device_types.set(types),
+                            Err(_) => super::report_error(
+                                &error_message,
+                                "Could not load device types.",
+                            ),
+                        }
+                    }
+                    Err(_) => super::report_error(&error_message, "Could not load device types."),
                 }
 
                 match invoke_command("get_current_device", JsValue::NULL).await {
@@ -189,6 +206,48 @@ pub fn devices() -> Html {
         })
     };
 
+    let on_device_type_change = {
+        let device_types = device_types.clone();
+        let error_message = error_message.clone();
+        let saving_device_type = saving_device_type.clone();
+        Callback::from(move |(device_name, device_type): (String, String)| {
+            if *saving_device_type {
+                return;
+            }
+            let device_types = device_types.clone();
+            let error_message = error_message.clone();
+            let saving_device_type = saving_device_type.clone();
+            saving_device_type.set(true);
+            spawn_local(async move {
+                let args = serde_wasm_bindgen::to_value(&serde_json::json!({
+                    "deviceName": device_name,
+                    "deviceType": device_type
+                }))
+                .unwrap();
+                match invoke_command("set_device_type", args).await {
+                    Ok(result) => match serde_wasm_bindgen::from_value::<String>(result) {
+                        Ok(saved_type) => {
+                            let mut types = (*device_types).clone();
+                            types.insert(device_name, saved_type);
+                            device_types.set(types);
+                            error_message.set(String::new());
+                        }
+                        Err(_) => {
+                            super::report_error(&error_message, "Could not save the device type.")
+                        }
+                    },
+                    Err(error) => super::report_error(
+                        &error_message,
+                        error
+                            .as_string()
+                            .unwrap_or_else(|| "Could not save the device type.".to_string()),
+                    ),
+                }
+                saving_device_type.set(false);
+            });
+        })
+    };
+
     html! {
         <>
             <h1 class="text-2xl font-bold text-left">{"Audio Device Management"}</h1>
@@ -213,10 +272,24 @@ pub fn devices() -> Html {
                             };
                             let on_switch = {
                                 let on_switch_device = on_switch_device.clone();
+                                let switch_device_name = device_name.clone();
                                 Callback::from(move |_event: MouseEvent| {
-                                    on_switch_device.emit(device_name.clone());
+                                    on_switch_device.emit(switch_device_name.clone());
                                 })
                             };
+                            let on_type_change = {
+                                let on_device_type_change = on_device_type_change.clone();
+                                let device_name = device_name.clone();
+                                Callback::from(move |event: Event| {
+                                    let select: HtmlSelectElement = event.target_unchecked_into();
+                                    on_device_type_change.emit((device_name.clone(), select.value()));
+                                })
+                            };
+                            let device_type = device_types
+                                .get(&device_name)
+                                .map(String::as_str)
+                                .unwrap_or("speakers");
+                            let is_headphones = device_type == "headphones";
                             html! {
                                 <div class="flex flex-row items-center justify-between gap-2">
                                     <label class="flex flex-row items-center gap-2">
@@ -228,6 +301,13 @@ pub fn devices() -> Html {
                                         />
                                         <span>{device}</span>
                                     </label>
+                                    <select
+                                        class="theme-select"
+                                        disabled={*saving_device_type}
+                                        onchange={on_type_change}>
+                                        <option value="speakers" selected={!is_headphones}>{"Speakers"}</option>
+                                        <option value="headphones" selected={is_headphones}>{"Headphones"}</option>
+                                    </select>
                                     <button
                                         onclick={on_switch}
                                         disabled={is_current || *saving_selection}
