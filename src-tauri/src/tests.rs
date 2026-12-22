@@ -62,7 +62,9 @@ fn selects_a_windows_installer_asset() {
     };
 
     assert_eq!(
-        windows_installer_asset(&release).unwrap().name,
+        windows_installer_asset(&release, InstalledPackageKind::MsiPerMachine)
+            .unwrap()
+            .name,
         "Tahono-Tray.msi"
     );
 }
@@ -77,8 +79,9 @@ fn update_check_rejects_releases_without_a_windows_installer() {
         }],
     };
 
-    assert!(windows_installer_asset(&release).is_err());
+    assert!(windows_installer_asset(&release, InstalledPackageKind::MsiPerMachine).is_err());
 }
+
 
 #[test]
 fn automatic_tray_icon_color_contrasts_with_the_system_theme() {

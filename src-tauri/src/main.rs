@@ -45,6 +45,13 @@ struct GitHubReleaseAsset {
     browser_download_url: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstalledPackageKind {
+    Nsis,
+    MsiPerUser,
+    MsiPerMachine,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum TrayIconColor {
     Auto,
@@ -834,45 +841,69 @@ fn release_is_newer(latest: &str, current: &str) -> Result<bool, String> {
     Ok(latest > current)
 }
 
-fn windows_installer_asset(release: &GitHubRelease) -> Result<&GitHubReleaseAsset, String> {
+fn detect_installed_package(install_dir: &Path) -> InstalledPackageKind {
+    // Tauri's NSIS installer always places uninstall.exe next to the main executable
+    if install_dir.join("uninstall.exe").exists() {
+        return InstalledPackageKind::Nsis;
+    }
+
+    // For MSI installs, check if the app lives in the user's AppData\Local folder
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let local_root = Path::new(&local_app_data);
+        if install_dir.starts_with(local_root) {
+            return InstalledPackageKind::MsiPerUser;
+        }
+    }
+
+    InstalledPackageKind::MsiPerMachine
+}
+
+fn windows_installer_asset(
+    release: &GitHubRelease,
+    kind: InstalledPackageKind,
+) -> Result<&GitHubReleaseAsset, String> {
+    let preferred_ext = match kind {
+        InstalledPackageKind::Nsis => ".exe",
+        InstalledPackageKind::MsiPerUser | InstalledPackageKind::MsiPerMachine => ".msi",
+    };
+
     release
         .assets
         .iter()
-        .find(|asset| asset.name.to_ascii_lowercase().ends_with(".msi"))
-        .or_else(|| {
-            release
-                .assets
-                .iter()
-                .find(|asset| asset.name.to_ascii_lowercase().ends_with(".exe"))
+        .find(|asset| asset.name.to_ascii_lowercase().ends_with(preferred_ext))
+        .ok_or_else(|| {
+            format!("The latest release has no matching ({preferred_ext}) Windows installer asset.")
         })
-        .ok_or_else(|| "The latest release has no Windows installer asset.".to_string())
 }
 
 fn update_installer_command(
     installer_path: &Path,
     install_dir: &Path,
     log_path: &Path,
+    kind: InstalledPackageKind,
 ) -> Result<Command, String> {
     let extension = installer_path
         .extension()
         .and_then(|extension| extension.to_str())
         .ok_or_else(|| "The downloaded update has no installer file extension.".to_string())?;
 
+    let clean_dir = install_dir.to_string_lossy();
+    let trimmed_dir = clean_dir.trim_end_matches(&['\\', '/'][..]);
+
     if extension.eq_ignore_ascii_case("msi") {
         let mut command = Command::new("msiexec.exe");
         command.arg("/i").arg(installer_path);
-
-        let clean_dir = install_dir.to_string_lossy();
-        let trimmed_dir = clean_dir.trim_end_matches(&['\\', '/'][..]);
 
         let mut install_dir_raw = OsString::from("INSTALLDIR=\"");
         install_dir_raw.push(trimmed_dir);
         install_dir_raw.push("\"");
         command.raw_arg(install_dir_raw);
 
+        if kind == InstalledPackageKind::MsiPerUser {
+            command.arg("ALLUSERS=2").arg("MSIINSTALLPERUSER=1");
+        }
+
         command
-            .arg("ALLUSERS=2")
-            .arg("MSIINSTALLPERUSER=1")
             .arg("/passive")
             .arg("/norestart")
             .arg("/log")
@@ -880,7 +911,13 @@ fn update_installer_command(
 
         Ok(command)
     } else if extension.eq_ignore_ascii_case("exe") {
-        Ok(Command::new(installer_path))
+        // NSIS silent update: /S is case-sensitive, and /D= must be the last argument and unquoted
+        let mut command = Command::new(installer_path);
+        let mut dir_arg = OsString::from("/D=");
+        dir_arg.push(trimmed_dir);
+
+        command.arg("/S").raw_arg(dir_arg);
+        Ok(command)
     } else {
         Err("The downloaded update is not a supported Windows installer.".to_string())
     }
@@ -893,6 +930,16 @@ fn report_update_install_error(app_handle: &tauri::AppHandle, message: String) {
     }
 }
 
+fn installed_app_paths() -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let executable_path = std::env::current_exe()
+        .map_err(|error| format!("Could not locate the running application: {error}"))?;
+    let install_dir = executable_path
+        .parent()
+        .ok_or_else(|| "Could not locate the application installation directory.".to_string())?
+        .to_path_buf();
+    Ok((executable_path, install_dir))
+}
+
 #[tauri::command]
 async fn check_for_updates(app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
     let release = fetch_latest_github_release().await?;
@@ -901,11 +948,13 @@ async fn check_for_updates(app_handle: tauri::AppHandle) -> Result<Option<String
         return Ok(None);
     }
 
-    windows_installer_asset(&release)?;
+    let (_, install_dir) = installed_app_paths()?;
+    let package_kind = detect_installed_package(&install_dir);
+    windows_installer_asset(&release, package_kind)?;
+
     Ok(Some(release.tag_name))
 }
 
-// TODO: Implement Tauri updater plugin
 #[tauri::command]
 async fn download_update(app_handle: tauri::AppHandle) -> Result<String, String> {
     let release = fetch_latest_github_release().await?;
@@ -913,14 +962,11 @@ async fn download_update(app_handle: tauri::AppHandle) -> Result<String, String>
     if !release_is_newer(&release.tag_name, &current_version)? {
         return Err("There is no newer version to download.".to_string());
     }
-    let executable_path = std::env::current_exe()
-        .map_err(|error| format!("Could not locate the running application: {error}"))?;
-    let install_dir = executable_path
-        .parent()
-        .ok_or_else(|| "Could not locate the application installation directory.".to_string())?
-        .to_path_buf();
 
-    let asset = windows_installer_asset(&release)?;
+    let (executable_path, install_dir) = installed_app_paths()?;
+    let package_kind = detect_installed_package(&install_dir);
+    let asset = windows_installer_asset(&release, package_kind)?;
+
     if !asset.browser_download_url.starts_with("https://github.com/") {
         return Err("The release installer URL is not a trusted GitHub URL.".to_string());
     }
@@ -954,7 +1000,12 @@ async fn download_update(app_handle: tauri::AppHandle) -> Result<String, String>
         .map_err(|error| format!("Could not save the downloaded update: {error}"))?;
 
     let install_log_path = update_dir.join("install.log");
-    let mut installer = update_installer_command(&update_path, &install_dir, &install_log_path)?;
+    let mut installer = update_installer_command(
+        &update_path,
+        &install_dir,
+        &install_log_path,
+        package_kind,
+    )?;
     let mut child = installer
         .spawn()
         .map_err(|error| format!("Could not launch the update installer: {error}"))?;
@@ -963,6 +1014,12 @@ async fn download_update(app_handle: tauri::AppHandle) -> Result<String, String>
         release.tag_name,
         update_path.display()
     );
+
+        let exe_name = executable_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| OsString::from("tahono_tray.exe"));
+    let relaunch_path = install_dir.join(exe_name);
 
     let app_handle_for_monitor = app_handle.clone();
     std::thread::spawn(move || {
@@ -988,13 +1045,23 @@ async fn download_update(app_handle: tauri::AppHandle) -> Result<String, String>
             return;
         }
 
-        if let Err(error) = std::process::Command::new(&executable_path).spawn() {
+        // Spawn the newly installed binary directly in its own detached job/process group
+        let mut relaunch = std::process::Command::new(&relaunch_path);
+        relaunch
+            .current_dir(&install_dir)
+            .creation_flags(0x00000008 | 0x01000000); // DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB
+
+        if let Err(error) = relaunch.spawn() {
             report_update_install_error(
                 &app_handle_for_monitor,
-                format!("The update installed, but the app could not be restarted: {error}"),
+                format!(
+                    "The update installed, but could not launch {}: {error}",
+                    relaunch_path.display()
+                ),
             );
             return;
         }
+
         app_handle_for_monitor.exit(0);
     });
 
