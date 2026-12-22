@@ -19,9 +19,10 @@ pub fn updates() -> Html {
     let available_version = use_state(|| None::<String>);
     let is_checking = use_state(|| false);
     let is_downloading = use_state(|| false);
-    let is_downloaded = use_state(|| false);
+    let is_installing = use_state(|| false);
     let status_message = use_state(String::new);
     let error_message = use_state(String::new);
+    let install_failed = use_mut_ref(|| false);
 
     {
         let version = version.clone();
@@ -48,37 +49,78 @@ pub fn updates() -> Html {
         });
     }
 
+    {
+        let is_downloading = is_downloading.clone();
+        let is_installing = is_installing.clone();
+        let status_message = status_message.clone();
+        let error_message = error_message.clone();
+        let install_failed = install_failed.clone();
+        use_effect_with((), move |_| {
+            spawn_local(async move {
+                let closure = Closure::<dyn FnMut(JsValue)>::new(move |event_obj: JsValue| {
+                    if let Ok(payload) = js_sys::Reflect::get(&event_obj, &"payload".into()) {
+                        if let Ok(message) = serde_wasm_bindgen::from_value::<String>(payload) {
+                            *install_failed.borrow_mut() = true;
+                            is_downloading.set(false);
+                            is_installing.set(false);
+                            status_message.set(String::new());
+                            report_update_error(
+                                &error_message,
+                                message,
+                                "Update installation failed",
+                            );
+                        }
+                    }
+                });
+                let _unlisten = listen_to_event(
+                    "update-install-failed",
+                    closure.as_ref().unchecked_ref(),
+                )
+                .await;
+                closure.forget();
+            });
+            || {}
+        });
+    }
+
     let on_check_or_download = {
         let available_version = available_version.clone();
         let is_checking = is_checking.clone();
         let is_downloading = is_downloading.clone();
-        let is_downloaded = is_downloaded.clone();
+        let is_installing = is_installing.clone();
         let status_message = status_message.clone();
         let error_message = error_message.clone();
+        let install_failed = install_failed.clone();
         Callback::from(move |_event: MouseEvent| {
-            if *is_checking || *is_downloading || *is_downloaded {
+            if *is_checking || *is_downloading || *is_installing {
                 return;
             }
 
             error_message.set(String::new());
             status_message.set(String::new());
+            *install_failed.borrow_mut() = false;
 
             if (*available_version).is_some() {
                 let is_downloading = is_downloading.clone();
-                let is_downloaded = is_downloaded.clone();
+                let is_installing = is_installing.clone();
                 let status_message = status_message.clone();
                 let error_message = error_message.clone();
+                let install_failed = install_failed.clone();
                 is_downloading.set(true);
                 spawn_local(async move {
                     match invoke_command("download_update", JsValue::NULL).await {
                         Ok(result) => match serde_wasm_bindgen::from_value::<String>(result) {
                             Ok(_) => {
-                                is_downloaded.set(true);
-                                status_message.set(
-                                    "Update downloaded. Applying it is not implemented yet."
-                                        .to_string(),
-                                );
-                                super::logger::Logger::info("Update downloaded.");
+                                if !*install_failed.borrow() {
+                                    is_installing.set(true);
+                                    status_message.set(
+                                        "The installer is running. Tahono Tray will restart after the update succeeds."
+                                            .to_string(),
+                                    );
+                                    super::logger::Logger::info(
+                                        "Update installer started.",
+                                    );
+                                }
                             }
                             Err(error) => report_update_error(
                                 &error_message,
@@ -157,15 +199,15 @@ pub fn updates() -> Html {
                         <button
                             type="button"
                             class="theme-control w-48 whitespace-nowrap py-2 px-3 rounded-lg disabled:opacity-50"
-                            disabled={*is_checking || *is_downloading || *is_downloaded}
+                            disabled={*is_checking || *is_downloading || *is_installing}
                             onclick={on_check_or_download}>
                             {
                                 if *is_checking {
                                     "Checking..."
                                 } else if *is_downloading {
                                     "Downloading..."
-                                } else if *is_downloaded {
-                                    "Downloaded"
+                                } else if *is_installing {
+                                    "Installing..."
                                 } else if available_version.is_some() {
                                     "Download & Update"
                                 } else {
@@ -180,4 +222,10 @@ pub fn updates() -> Html {
             </div>
         </>
     }
+}
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "event"], js_name = listen)]
+    async fn listen_to_event(event: &str, handler: &js_sys::Function) -> JsValue;
 }

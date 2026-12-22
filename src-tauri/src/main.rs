@@ -25,6 +25,10 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
     REG_VALUE_TYPE,
 };
+use std::ffi::OsString;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
 
 const GITHUB_RELEASES_API_URL: &str =
     "https://api.github.com/repos/windsywinds/tahono-tray/releases/latest";
@@ -844,6 +848,51 @@ fn windows_installer_asset(release: &GitHubRelease) -> Result<&GitHubReleaseAsse
         .ok_or_else(|| "The latest release has no Windows installer asset.".to_string())
 }
 
+fn update_installer_command(
+    installer_path: &Path,
+    install_dir: &Path,
+    log_path: &Path,
+) -> Result<Command, String> {
+    let extension = installer_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .ok_or_else(|| "The downloaded update has no installer file extension.".to_string())?;
+
+    if extension.eq_ignore_ascii_case("msi") {
+        let mut command = Command::new("msiexec.exe");
+        command.arg("/i").arg(installer_path);
+
+        let clean_dir = install_dir.to_string_lossy();
+        let trimmed_dir = clean_dir.trim_end_matches(&['\\', '/'][..]);
+
+        let mut install_dir_raw = OsString::from("INSTALLDIR=\"");
+        install_dir_raw.push(trimmed_dir);
+        install_dir_raw.push("\"");
+        command.raw_arg(install_dir_raw);
+
+        command
+            .arg("ALLUSERS=2")
+            .arg("MSIINSTALLPERUSER=1")
+            .arg("/passive")
+            .arg("/norestart")
+            .arg("/log")
+            .arg(log_path);
+
+        Ok(command)
+    } else if extension.eq_ignore_ascii_case("exe") {
+        Ok(Command::new(installer_path))
+    } else {
+        Err("The downloaded update is not a supported Windows installer.".to_string())
+    }
+}
+
+fn report_update_install_error(app_handle: &tauri::AppHandle, message: String) {
+    log::error!("{message}");
+    if let Err(error) = app_handle.emit("update-install-failed", message) {
+        log::error!("Could not report update installation failure: {error}");
+    }
+}
+
 #[tauri::command]
 async fn check_for_updates(app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
     let release = fetch_latest_github_release().await?;
@@ -856,6 +905,7 @@ async fn check_for_updates(app_handle: tauri::AppHandle) -> Result<Option<String
     Ok(Some(release.tag_name))
 }
 
+// TODO: Implement Tauri updater plugin
 #[tauri::command]
 async fn download_update(app_handle: tauri::AppHandle) -> Result<String, String> {
     let release = fetch_latest_github_release().await?;
@@ -863,6 +913,12 @@ async fn download_update(app_handle: tauri::AppHandle) -> Result<String, String>
     if !release_is_newer(&release.tag_name, &current_version)? {
         return Err("There is no newer version to download.".to_string());
     }
+    let executable_path = std::env::current_exe()
+        .map_err(|error| format!("Could not locate the running application: {error}"))?;
+    let install_dir = executable_path
+        .parent()
+        .ok_or_else(|| "Could not locate the application installation directory.".to_string())?
+        .to_path_buf();
 
     let asset = windows_installer_asset(&release)?;
     if !asset.browser_download_url.starts_with("https://github.com/") {
@@ -897,8 +953,51 @@ async fn download_update(app_handle: tauri::AppHandle) -> Result<String, String>
     fs::write(&update_path, bytes)
         .map_err(|error| format!("Could not save the downloaded update: {error}"))?;
 
-    // TODO: Downloaded update and handle install.
-    log::info!("Downloaded update {} to {}", release.tag_name, update_path.display());
+    let install_log_path = update_dir.join("install.log");
+    let mut installer = update_installer_command(&update_path, &install_dir, &install_log_path)?;
+    let mut child = installer
+        .spawn()
+        .map_err(|error| format!("Could not launch the update installer: {error}"))?;
+    log::info!(
+        "Launched update installer for {} from {}",
+        release.tag_name,
+        update_path.display()
+    );
+
+    let app_handle_for_monitor = app_handle.clone();
+    std::thread::spawn(move || {
+        let status = match child.wait() {
+            Ok(status) => status,
+            Err(error) => {
+                report_update_install_error(
+                    &app_handle_for_monitor,
+                    format!("Could not wait for the update installer: {error}"),
+                );
+                return;
+            }
+        };
+        if !status.success() && status.code() != Some(3010) {
+            report_update_install_error(
+                &app_handle_for_monitor,
+                format!(
+                    "The update installer failed with exit code {:?}. See {}.",
+                    status.code(),
+                    install_log_path.display()
+                ),
+            );
+            return;
+        }
+
+        if let Err(error) = std::process::Command::new(&executable_path).spawn() {
+            report_update_install_error(
+                &app_handle_for_monitor,
+                format!("The update installed, but the app could not be restarted: {error}"),
+            );
+            return;
+        }
+        app_handle_for_monitor.exit(0);
+    });
+
     Ok(update_path.to_string_lossy().into_owned())
 }
 
